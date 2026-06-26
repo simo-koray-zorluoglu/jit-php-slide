@@ -27,6 +27,7 @@ hr() { printf '%.0s-' {1..60}; echo; }
 # wir nutzen Bash-SECONDS bzw. EPOCHREALTIME, plus die script-interne Messung.
 timed_run() {
     local t0 t1
+    printf '    $ %s\n' "$*"
     if [[ -n "${EPOCHREALTIME:-}" ]]; then
         t0="${EPOCHREALTIME/,/.}"
         "$@"

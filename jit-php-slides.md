@@ -113,6 +113,164 @@ SPEAKER NOTES:
 
 ---
 
+# Die berühmten 4 Ziffern: `opcache.jit=1255`
+
+Das ist **keine** Bitmaske – jede Ziffer ist eine eigene Option.
+Und die Gemeinheit: die Reihenfolge ist **umgekehrt** zum RFC. Gelesen
+wird `CRTO`:
+
+```text
+opcache.jit = 1 2 5 5
+              │ │ │ └─ O  Optimization: 5 = max (Typ-Inferenz + innere Analyse)
+              │ │ └─── T  Trigger:      5 = Tracing JIT (findet heiße Pfade)
+              │ └───── R  Register:     2 = globaler Linear-Scan-Allocator
+              └─────── C  CPU:          1 = AVX-Instruktionen erlauben
+```
+
+Praktisch musst du dir das **nicht** merken – es gibt Aliase:
+
+```ini
+opcache.enable=1
+opcache.jit_buffer_size=100M   ; DAS ist der eigentliche An-/Aus-Schalter
+opcache.jit=tracing            ; empfohlen; Default, wenn weggelassen
+```
+
+Die Aliase entsprechen exakt einer Ziffern-Form (geprüft auf 8.6):
+
+```text
+opcache.jit=tracing   ==  1254   (Tracing,   Opt-Level 4)  ← Default
+opcache.jit=function  ==  1205   (vorab,     Opt-Level 5)
+opcache.jit=1255          (Tracing,   Opt-Level 5)  ← unsere Demos
+```
+
+Gleich nehmen wir **O, T, R, C** einzeln auseinander.
+
+<!--
+SPEAKER NOTES:
+- Kernpunkt: opcache.jit_buffer_size ist der ECHTE Schalter. buffer=0 -> JIT aus.
+- opcache.jit ist OPTIONAL; ohne Angabe nimmt PHP 'tracing' (=1254) als Default.
+- Die 4 Ziffern (CRTO) stammen aus dem urspruenglichen RFC. Weil das so
+  unfreundlich war, kamen spaeter die Aliase 'tracing' und 'function' dazu.
+- Auf dem 8.6-Build verifiziert: tracing=1254, function=1205. 1255 ist Tracing
+  mit Opt-Level 5 (eine Stufe ueber dem tracing-Default O=4).
+- Warum nicht einfach 4 getrennte Settings? Gute Frage - weiss keiner so genau. :)
+- Live zeigbar mit:  php ... -d opcache.jit=tracing demos/jit-config.php
+-->
+
+---
+
+# O — Optimization Level: *wie schlau* übersetzt wird
+
+Wie viel **Analyse** steckt der Compiler rein, bevor er Maschinencode baut?
+
+```text
+0  kein JIT
+1  minimal – ruft nur die Standard-VM-Handler (weniger Dispatch-Overhead)
+2  ausgewählte VM-Handler inlinen
+3  Typ-Inferenz pro Funktion
+4  + über den Aufrufbaum (call tree)
+5  + innere Prozedur-Analyse  ← maximal
+```
+
+**Unter der Haube:** Höheres O = mehr Typ-Inferenz. Kann PHP beweisen, dass
+`$a` und `$b` *immer* `float` sind, gibt es **direkte CPU-Float-Befehle** aus –
+statt bei jeder Operation zu prüfen „int? float? Objekt? Overflow?“.
+
+```php
+function laenge(float $a, float $b): float {
+    return sqrt($a * $a + $b * $b);   // O>=3: rohe Float-Mathe statt zval-Geprüfe
+}
+```
+
+<!--
+SPEAKER NOTES:
+- "zval" = die interne PHP-Variablenbox, die immer den Typ mitfuehrt.
+- Ohne Typwissen muss jede Rechnung den Typ zur Laufzeit pruefen -> Overhead.
+- Mit Typ-Inferenz faellt das weg: der JIT weiss schon, es ist float.
+- O3 schaut in eine Funktion, O4 ueber Aufrufe hinweg, O5 noch tiefer.
+- Praxis: man dreht O selten von Hand; 'tracing' nimmt O4, 1255 nimmt O5.
+-->
+
+---
+
+# T — Trigger: *wann & wie* übersetzt wird (das Spannende)
+
+```text
+0  alle Funktionen schon beim Laden kompilieren   (= Alias "function")
+1  eine Funktion bei ihrer ersten Ausführung
+2  ersten Request profilen, beim zweiten heiße Funktionen kompilieren
+3  on-the-fly profilen, heiße Funktionen kompilieren
+4  nur Funktionen mit @jit im Doc-Comment
+5  Tracing JIT – heiße Pfade aufzeichnen            (= Alias "tracing")
+```
+
+Die zwei, die in der Praxis zählen:
+
+```php
+function quadrat(float $x): float { return $x * $x; }
+
+$summe = 0.0;
+for ($i = 0; $i < 50_000_000; $i++) {
+    $summe += quadrat((float) $i);   // heiße Schleife ruft kleine Funktion
+}
+```
+
+- **function (T=0):** kompiliert `quadrat()` und die Schleife **vorab & getrennt**,
+  jede für sich. Sicher, aber konservativ an der Funktionsgrenze.
+- **tracing (T=5):** lässt es laufen, merkt „Schleife ist heiß“, zeichnet den
+  **echten Pfad inkl. Sprung in `quadrat()`** auf, sieht „da fließt immer float“
+  und baut `quadrat()` direkt in die Schleife ein (**Inlining**) → meist schneller.
+
+<!--
+SPEAKER NOTES:
+- DAS ist der wichtigste der vier Punkte. tracing vs function gut erklaeren.
+- Tracing JIT = Idee aus der JS-/LuaJIT-Welt: erst interpretieren, heisse
+  Schleifen erkennen, den realen Ausfuehrungs-"Trace" aufzeichnen, dann genau
+  diesen Pfad als Maschinencode bauen - mit "Guards", die zur Not zurueck in
+  den Interpreter fallen, falls eine Annahme (z.B. der Typ) doch nicht stimmt.
+- Function JIT sieht jede Funktion isoliert, vorab, ohne Laufzeit-Typen.
+- Deshalb empfehlen die Internals 'tracing': sieht ueber Grenzen, kann inlinen.
+- Live zeigbar: demos/jit-config.php mit -d opcache.jit=function vs =tracing.
+-->
+
+---
+
+# R & C — die zwei kleinen Stellschrauben
+
+**R — Register Allocation:** Werte in **CPU-Registern** statt im RAM halten.
+
+```text
+0  aus      1  lokal      2  global (Linear-Scan)  ← empfohlen
+```
+
+Register = die paar ultraschnellen Speicherplätze *in* der CPU. Bleibt der
+Schleifenzähler oder die Summe im Register, spart man pro Runde einen
+Speicherzugriff. „Global“ heißt: über die ganze Funktion/den Trace hinweg.
+
+**C — CPU-specific:** moderne Befehlssätze nutzen.
+
+```text
+0  aus      1  AVX-Instruktionen erlauben
+```
+
+AVX ist **SIMD**: *eine* Instruktion rechnet mit *mehreren* Werten gleichzeitig –
+hilft bei viel Float-Mathe, wenn die CPU es kann.
+
+> Fazit der vier: In der Praxis stellst du **O/T/R/C fast nie von Hand** ein.
+> `opcache.jit=tracing` (oder `1255`) deckt für die allermeisten alles ab.
+
+<!--
+SPEAKER NOTES:
+- Register-Allokation kurz halten: CPU hat nur wenige, sehr schnelle Register.
+  Linear-Scan ist ein verbreiteter, schneller Allokations-Algorithmus.
+- "global" = ueber die ganze Funktion, "local" = nur kleine Blocks.
+- AVX/SIMD nur antippen: ein Befehl, mehrere Daten gleichzeitig.
+- Wichtigste Botschaft am Ende: keiner muss die Ziffern von Hand drehen.
+  Das war ein Blick unter die Haube, kein Pflichtwissen fuer den Alltag.
+-->
+
+---
+
 # Das große Missverständnis
 
 > „PHP 8 hat JIT! Jetzt ist Laravel/Symfony endlich schnell!"
